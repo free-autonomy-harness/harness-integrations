@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Telegram-коннектор FAH (P4.2): доставка события в чат.
+
+Вход — JSON события (тип, title, detail, url). Отправка через Bot API
+`sendMessage`; токен и chat id — только из env (secrets репо). Fail-soft:
+сетевые ошибки/429 — retry с backoff, в лог пишется причина БЕЗ токена;
+недоступность Telegram не роняет цикл харнеса (exit 0 с пометкой skipped).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = "https://api.telegram.org"
+TIMEOUT = 15
+
+
+def send_message(token: str, chat_id: str, text: str, *, timeout: int = TIMEOUT) -> dict:
+    payload = {"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": True}
+    req = urllib.request.Request(
+        f"{API}/bot{token}/sendMessage",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def send_with_retry(token: str, chat_id: str, text: str, *, attempts: int = 3) -> bool:
+    """Отправка с retry (429/сеть). Возвращает True при доставке."""
+    for attempt in range(1, attempts + 1):
+        try:
+            send_message(token, chat_id, text)
+            return True
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            if code == 429 and attempt < attempts:
+                retry_after = 2
+                try:
+                    body = json.loads(exc.read().decode("utf-8", "replace"))
+                    retry_after = int(body.get("parameters", {}).get("retry_after", 2))
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(min(retry_after, 30))
+                continue
+            if code in (500, 502, 503, 504) and attempt < attempts:
+                time.sleep(2 * attempt)
+                continue
+            print(f"[telegram] HTTP {code} — skip", file=sys.stderr)
+            return False
+        except urllib.error.URLError as exc:
+            if attempt < attempts:
+                time.sleep(2 * attempt)
+                continue
+            print(f"[telegram] network error: {exc.reason} — skip", file=sys.stderr)
+            return False
+    return False
+
+
+def format_event(event: dict) -> str:
+    """Короткая человеческая строка события (не JSON)."""
+    kind = str(event.get("type") or "event")
+    title = str(event.get("title") or "").strip()
+    detail = str(event.get("detail") or "").strip()
+    url = str(event.get("url") or "").strip()
+    parts = [f"[{kind}] {title}".strip()]
+    if detail:
+        parts.append(detail)
+    if url:
+        parts.append(url)
+    return "\n".join(parts)[:3900]
+
+
+def main(argv: list[str] | None = None) -> int:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("[telegram] TELEGRAM_BOT_TOKEN/CHAT_ID не заданы — skip", file=sys.stderr)
+        return 0  # fail-soft: коннектор не должен ронять цикл
+    raw = os.environ.get("EVENT_JSON", "").strip()
+    if not raw:
+        print("[telegram] EVENT_JSON пуст — skip", file=sys.stderr)
+        return 0
+    try:
+        event = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"[telegram] invalid EVENT_JSON: {exc} — skip", file=sys.stderr)
+        return 0
+    text = format_event(event)
+    ok = send_with_retry(token, chat_id, text)
+    print(f"[telegram] {'delivered' if ok else 'skipped'}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

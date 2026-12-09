@@ -1,0 +1,31 @@
+name: integrations / telegram
+# P4.2: коннектор Telegram — события из work/notify и core/daily через
+# repository_dispatch. Падение коннектора не влияет на цикл харнеса (fail-soft).
+
+on:
+  repository_dispatch:
+    types: [harness-event]
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Send event to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EVENT_JSON: ${{ toJson(github.event.client_payload) }}
+        run: |
+          python connectors/telegram/send.py
