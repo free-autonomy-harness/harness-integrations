@@ -17,10 +17,15 @@ import urllib.request
 
 API = "https://api.telegram.org"
 TIMEOUT = 15
+MAX_TEXT_LENGTH = 3900
 
 
 def send_message(token: str, chat_id: str, text: str, *, timeout: int = TIMEOUT) -> dict:
-    payload = {"chat_id": chat_id, "text": text[:3900], "disable_web_page_preview": True}
+    payload = {
+        "chat_id": chat_id,
+        "text": text[:MAX_TEXT_LENGTH],
+        "disable_web_page_preview": True,
+    }
     req = urllib.request.Request(
         f"{API}/bot{token}/sendMessage",
         data=json.dumps(payload).encode("utf-8"),
@@ -48,16 +53,18 @@ def send_with_retry(token: str, chat_id: str, text: str, *, attempts: int = 3) -
                     pass
                 time.sleep(min(retry_after, 30))
                 continue
-            if code in (500, 502, 503, 504) and attempt < attempts:
+            if 500 <= code < 600 and attempt < attempts:
                 time.sleep(2 * attempt)
                 continue
             print(f"[telegram] HTTP {code} — skip", file=sys.stderr)
             return False
-        except urllib.error.URLError as exc:
+        except OSError:
+            # URLError, timeout and connection errors are OSError subclasses.
+            # Do not log the exception: it can contain the credential-bearing URL.
             if attempt < attempts:
                 time.sleep(2 * attempt)
                 continue
-            print(f"[telegram] network error: {exc.reason} — skip", file=sys.stderr)
+            print("[telegram] network error — skip", file=sys.stderr)
             return False
     return False
 
@@ -73,7 +80,7 @@ def format_event(event: dict) -> str:
         parts.append(detail)
     if url:
         parts.append(url)
-    return "\n".join(parts)[:3900]
+    return "\n".join(parts)[:MAX_TEXT_LENGTH]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,6 +97,9 @@ def main(argv: list[str] | None = None) -> int:
         event = json.loads(raw)
     except json.JSONDecodeError as exc:
         print(f"[telegram] invalid EVENT_JSON: {exc} — skip", file=sys.stderr)
+        return 0
+    if not isinstance(event, dict):
+        print("[telegram] EVENT_JSON должен быть JSON-объектом — skip", file=sys.stderr)
         return 0
     text = format_event(event)
     ok = send_with_retry(token, chat_id, text)
