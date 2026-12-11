@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 import unittest
 import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -14,47 +16,160 @@ from connectors.telegram import send  # noqa: E402
 
 
 class FormatEventTest(unittest.TestCase):
-    def test_short_human_string(self) -> None:
+    def test_event_fields_have_stable_format(self) -> None:
         text = send.format_event({
             "type": "publish_dispatched",
             "title": "[fain] #43",
             "detail": "success via minimax",
             "url": "https://example.com/run",
         })
-        self.assertIn("publish_dispatched", text)
-        self.assertIn("[fain] #43", text)
-        self.assertIn("success via minimax", text)
-        self.assertIn("https://example.com/run", text)
+        self.assertEqual(
+            text,
+            "[publish_dispatched] [fain] #43\n"
+            "success via minimax\n"
+            "https://example.com/run",
+        )
 
-    def test_empty_fields_ok(self) -> None:
-        text = send.format_event({"type": "daily_digest", "title": "Дайджест"})
-        self.assertIn("daily_digest", text)
+    def test_empty_optional_fields_are_omitted(self) -> None:
+        self.assertEqual(
+            send.format_event({"type": "daily_digest", "title": "Дайджест"}),
+            "[daily_digest] Дайджест",
+        )
+        self.assertEqual(send.format_event({"title": "Без типа"}), "[event] Без типа")
+
+
+class SendMessageTest(unittest.TestCase):
+    def test_text_limit_boundary_and_payload(self) -> None:
+        response = mock.MagicMock()
+        response.read.return_value = b'{"ok": true}'
+        response.__enter__.return_value = response
+
+        with mock.patch.object(send.urllib.request, "urlopen", return_value=response) as urlopen:
+            for length in (send.MAX_TEXT_LENGTH, send.MAX_TEXT_LENGTH + 1, 5000):
+                with self.subTest(length=length):
+                    result = send.send_message("test-token", "chat", "x" * length)
+                    self.assertEqual(result, {"ok": True})
+
+        self.assertEqual(urlopen.call_count, 3)
+        for index, length in enumerate((send.MAX_TEXT_LENGTH, send.MAX_TEXT_LENGTH + 1, 5000)):
+            request = urlopen.call_args_list[index].args[0]
+            payload = json.loads(request.data.decode("utf-8"))
+            self.assertEqual(payload["chat_id"], "chat")
+            self.assertEqual(len(payload["text"]), min(length, send.MAX_TEXT_LENGTH))
+            self.assertEqual(payload["text"], "x" * min(length, send.MAX_TEXT_LENGTH))
+            self.assertTrue(payload["disable_web_page_preview"])
 
 
 class SendRetryTest(unittest.TestCase):
-    def test_429_then_success(self) -> None:
-        calls = []
-
-        def fake_send(token, chat_id, text, *, timeout=0):
-            calls.append(1)
-            if len(calls) == 1:
-                raise urllib.error.HTTPError("url", 429, "Too Many", {}, io.BytesIO(b"{}"))
-            return {"ok": True}
-
-        with mock.patch.object(send, "send_message", side_effect=fake_send), \
-             mock.patch.object(send.time, "sleep", return_value=None):
+    def test_429_uses_retry_after_then_succeeds(self) -> None:
+        rate_limited = urllib.error.HTTPError(
+            "https://api.telegram.org/bot-token/sendMessage",
+            429,
+            "Too Many",
+            {},
+            io.BytesIO(b'{"parameters": {"retry_after": 7}}'),
+        )
+        with mock.patch.object(send, "send_message", side_effect=[rate_limited, {"ok": True}]) as mocked_send, \
+             mock.patch.object(send.time, "sleep", return_value=None) as sleep:
             ok = send.send_with_retry("t", "c", "text")
+
         self.assertTrue(ok)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(mocked_send.call_count, 2)
+        sleep.assert_called_once_with(7)
 
-    def test_network_error_fail_soft(self) -> None:
-        def fake_send(token, chat_id, text, *, timeout=0):
-            raise urllib.error.URLError("down")
+    def test_5xx_then_success(self) -> None:
+        for code in (500, 599):
+            with self.subTest(code=code):
+                server_error = urllib.error.HTTPError(
+                    "https://api.telegram.org/bot-token/sendMessage",
+                    code,
+                    "Server Error",
+                    {},
+                    io.BytesIO(b"{}"),
+                )
+                with mock.patch.object(send, "send_message", side_effect=[server_error, {"ok": True}]) as mocked_send, \
+                     mock.patch.object(send.time, "sleep", return_value=None) as sleep:
+                    ok = send.send_with_retry("t", "c", "text")
 
-        with mock.patch.object(send, "send_message", side_effect=fake_send), \
-             mock.patch.object(send.time, "sleep", return_value=None):
+                self.assertTrue(ok)
+                self.assertEqual(mocked_send.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_network_error_then_success(self) -> None:
+        with mock.patch.object(
+            send,
+            "send_message",
+            side_effect=[urllib.error.URLError("down"), {"ok": True}],
+        ) as mocked_send, mock.patch.object(send.time, "sleep", return_value=None) as sleep:
             ok = send.send_with_retry("t", "c", "text", attempts=2)
+
+        self.assertTrue(ok)
+        self.assertEqual(mocked_send.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_network_error_exhaustion_is_fail_soft(self) -> None:
+        with mock.patch.object(
+            send,
+            "send_message",
+            side_effect=urllib.error.URLError("down"),
+        ) as mocked_send, mock.patch.object(send.time, "sleep", return_value=None) as sleep:
+            ok = send.send_with_retry("t", "c", "text", attempts=3)
+
         self.assertFalse(ok)
+        self.assertEqual(mocked_send.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(4)])
+
+    def test_logs_do_not_expose_token_or_request_url(self) -> None:
+        token = "unit-test-token-123456"
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        errors = (
+            urllib.error.URLError(f"request failed: {url}"),
+            urllib.error.HTTPError(url, 503, token, {}, io.BytesIO(b"{}")),
+        )
+
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with mock.patch.object(send, "send_message", side_effect=error), \
+                     mock.patch.object(send.time, "sleep", return_value=None), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    ok = send.send_with_retry(token, "chat", "text", attempts=2)
+
+                self.assertFalse(ok)
+                output = stdout.getvalue() + stderr.getvalue()
+                self.assertNotIn(token, output)
+                self.assertNotIn(url, output)
+
+
+class MainTest(unittest.TestCase):
+    def test_missing_secrets_skips_without_network(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.dict(
+            send.os.environ,
+            {"TELEGRAM_BOT_TOKEN": "", "TELEGRAM_CHAT_ID": ""},
+            clear=False,
+        ), mock.patch.object(send, "send_with_retry") as mocked_send, redirect_stderr(stderr):
+            self.assertEqual(send.main(), 0)
+
+        mocked_send.assert_not_called()
+        self.assertIn("skip", stderr.getvalue())
+
+    def test_non_object_event_is_fail_soft(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.dict(
+            send.os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "short-token",
+                "TELEGRAM_CHAT_ID": "chat",
+                "EVENT_JSON": "[]",
+            },
+            clear=False,
+        ), mock.patch.object(send, "send_with_retry") as mocked_send, redirect_stderr(stderr):
+            self.assertEqual(send.main(), 0)
+
+        mocked_send.assert_not_called()
+        self.assertIn("skip", stderr.getvalue())
 
 
 if __name__ == "__main__":
